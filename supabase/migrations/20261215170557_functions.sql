@@ -106,3 +106,68 @@ end $$;
 
 create trigger shifts_rules before insert or update on shifts
 for each row execute function trg_shifts_rules();
+
+-- ===========================================================================
+-- T1.5 - shifts_delete: no delete in a locked period, except the purge (D1)
+-- ===========================================================================
+create function trg_shifts_delete() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare
+  v_purge boolean := coalesce(current_setting('app.context', true), '') = 'purge';
+begin
+  -- the retention purge is the only thing allowed to delete from a locked period
+  if not v_purge
+     and exists (select 1 from periods pe, settings pa
+                 where pe.locked
+                   and (old.starts_at at time zone pa.timezone)::date
+                       between pe.start_date and pe.end_date) then
+    raise exception 'PERIOD_LOCKED' using errcode = 'P0001';
+  end if;
+  -- the linked assignment goes back to 'scheduled' (the next nightly close
+  -- marks it 'absent' if its day is past)
+  if old.assignment_id is not null and not v_purge then
+    update assignments set status = 'scheduled' where id = old.assignment_id;
+  end if;
+  return old;
+end $$;
+
+create trigger shifts_delete before delete on shifts
+for each row execute function trg_shifts_delete();
+
+-- ===========================================================================
+-- T1.5 - audit: before/after of every change, with its author
+-- ===========================================================================
+-- security definer: audit_log has no insert policy, so nobody can forge or
+-- erase it through the API. auth.uid() is still the caller here, so
+-- created_by (default auth.uid()) is the real author.
+create function trg_audit() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  insert into audit_log (table_name, row_id, action, old_data, new_data)
+  values (tg_table_name,
+          coalesce(to_jsonb(new) ->> 'id', to_jsonb(old) ->> 'id',
+                   (to_jsonb(new) ->> 'shift_a') || '-' || (to_jsonb(new) ->> 'shift_b'),
+                   (to_jsonb(old) ->> 'shift_a') || '-' || (to_jsonb(old) ->> 'shift_b')),
+          tg_op,
+          case when tg_op in ('UPDATE', 'DELETE') then to_jsonb(old) end,
+          case when tg_op in ('INSERT', 'UPDATE') then to_jsonb(new) end);
+  return null;
+end $$;
+
+-- one "after" trigger per audited table
+create trigger audit after insert or update or delete on shifts
+  for each row execute function trg_audit();
+create trigger audit after insert or update or delete on profiles
+  for each row execute function trg_audit();
+create trigger audit after insert or update or delete on positions
+  for each row execute function trg_audit();
+create trigger audit after insert or update or delete on periods
+  for each row execute function trg_audit();
+create trigger audit after insert or update or delete on settings
+  for each row execute function trg_audit();
+create trigger audit after insert or update or delete on accepted_conflicts
+  for each row execute function trg_audit();
+create trigger audit after insert or update or delete on shift_templates
+  for each row execute function trg_audit();
+create trigger audit after insert or update or delete on assignments
+  for each row execute function trg_audit();
