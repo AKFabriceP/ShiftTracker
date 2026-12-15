@@ -1,54 +1,46 @@
-# shifttracker
+# ShiftTracker
 
-This template should help get you started developing with Vue 3 in Vite.
+Feuille de temps et pointage des quarts de travail (PWA Vue 3 + Supabase).
 
-## Recommended IDE Setup
+> Documentation complète à venir (phase 8).
 
-[VS Code](https://code.visualstudio.com/) + [Vue (Official)](https://marketplace.visualstudio.com/items?itemName=Vue.volar) (and disable Vetur).
+## Prérequis
 
-## Recommended Browser Setup
+- Node.js 22.18+ ou 24.12+
+- [Supabase CLI](https://supabase.com/docs/guides/cli)
+- Docker Desktop **démarré** (requis par `supabase start`)
 
-- Chromium-based browsers (Chrome, Edge, Brave, etc.):
-  - [Vue.js devtools](https://chromewebstore.google.com/detail/vuejs-devtools/nhdogjmejiglipccpnnnanhbledajbpd)
-  - [Turn on Custom Object Formatter in Chrome DevTools](http://bit.ly/object-formatters)
-- Firefox:
-  - [Vue.js devtools](https://addons.mozilla.org/en-US/firefox/addon/vue-js-devtools/)
-  - [Turn on Custom Object Formatter in Firefox DevTools](https://fxdx.dev/firefox-devtools-custom-object-formatters/)
-
-## Type Support for `.vue` Imports in TS
-
-TypeScript cannot handle type information for `.vue` imports by default, so we replace the `tsc` CLI with `vue-tsc` for type checking. In editors, we need [Volar](https://marketplace.visualstudio.com/items?itemName=Vue.volar) to make the TypeScript language service aware of `.vue` types.
-
-## Customize configuration
-
-See [Vite Configuration Reference](https://vite.dev/config/).
-
-## Project Setup
+## Installation
 
 ```sh
 npm install
+supabase start          # premier lancement : téléchargement des images (plusieurs minutes)
+supabase status         # affiche l'URL de l'API et la clé publishable
 ```
 
-### Compile and Hot-Reload for Development
+Copier `.env.example` en `.env.local` et y reporter la clé publishable affichée par `supabase status`.
+
+## Développement
 
 ```sh
-npm run dev
+npm run dev             # application : http://localhost:5173
 ```
 
-### Type-Check, Compile and Minify for Production
+Studio Supabase local : <http://127.0.0.1:54323>
 
-```sh
-npm run build
-```
+## Scripts utiles
 
-### Run Unit Tests with [Vitest](https://vitest.dev/)
+| Commande            | Rôle                                                  |
+| ------------------- | ----------------------------------------------------- |
+| `npm run db:reset`  | Reconstruit la base locale (migrations + `seed.sql`)  |
+| `npm run db:test`   | Lance les tests pgTAP (`supabase/tests`)              |
+| `npm run db:types`  | Régénère `src/types/database.ts` (base locale)        |
+| `npm run test:unit` | Tests unitaires (Vitest)                              |
+| `npm run lint`      | Lint (oxlint + ESLint)                                |
+| `npm run build`     | Vérification des types + build de production          |
 
-```sh
-npm run test:unit
-```
+## Sécurité
 
-### Lint with [ESLint](https://eslint.org/)
-
-```sh
-npm run lint
-```
+- Ne jamais committer `.env.local` ni la clé secrète Supabase.
+- Ne jamais lancer `supabase db reset --linked` sur la production.
+- Aucune donnée d'employé dans le dépôt : les sauvegardes (`backups/`) restent locales et chiffrées.

@@ -39,3 +39,9 @@ __screenshots__/
 
 # Vite
 *.timestamp-*-*.mjs
+
+.env.local
+.env.*.local
+supabase/.temp
+supabase/.branches
+backups/
