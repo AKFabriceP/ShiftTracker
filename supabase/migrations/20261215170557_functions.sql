@@ -404,3 +404,129 @@ grant execute on function lock_period(bigint, boolean)          to authenticated
 grant execute on function unlock_period(bigint)                 to authenticated;
 grant execute on function admin_create_profile(uuid, jsonb)     to authenticated;
 grant execute on function admin_update_profile(uuid, jsonb)     to authenticated;
+
+-- ===========================================================================
+-- T1.7 - Rounding, totals, details, regularization
+-- Rounding is applied only when computing: raw data never changes. A locked
+-- period uses its frozen_rounding, an open one the current setting.
+-- ===========================================================================
+create function round_time(ts timestamptz, minutes int) returns timestamptz
+language sql immutable as $$
+  select case when minutes = 0 or ts is null then ts
+         else to_timestamp(round(extract(epoch from ts) / (minutes * 60))
+                           * minutes * 60) end
+$$;
+
+-- hours per employee for a period (admin only; security invoker: RLS applies too)
+create function fn_totals(p_period bigint)
+returns table (employee_id uuid, employee_number text, first_name text, last_name text,
+               hours numeric, shift_count int, unapproved_count int, open_count int)
+language plpgsql stable security invoker set search_path = public as $$
+begin
+  if not is_admin() then raise exception 'ACCESS_DENIED' using errcode = 'P0001'; end if;
+  return query
+  with pe as (
+    select pe.start_date, pe.end_date, pa.timezone,
+           coalesce(pe.frozen_rounding, pa.rounding_minutes)::int as rounding
+    from periods pe cross join settings pa where pe.id = p_period
+  ), q as (
+    select q.* from shifts q, pe
+    where (q.starts_at at time zone pe.timezone)::date between pe.start_date and pe.end_date
+  )
+  select p.id, p.employee_number, p.first_name, p.last_name,
+         round(coalesce(sum(extract(epoch from round_time(q.ends_at, pe.rounding)
+                                             - round_time(q.starts_at, pe.rounding)))
+                        filter (where q.ends_at is not null), 0) / 3600.0, 2),
+         count(q.id)::int,
+         (count(q.id) filter (where q.status = 'submitted'))::int,
+         (count(q.id) filter (where q.ends_at is null))::int
+  from profiles p
+  cross join pe
+  left join q on q.employee_id = p.id
+  group by p.id, p.employee_number, p.first_name, p.last_name
+  having count(q.id) > 0 or bool_or(p.active)
+  order by p.last_name, p.first_name;
+end $$;
+
+-- one line per shift, for the CSV export (admin only)
+create function fn_details(p_period bigint)
+returns table (shift_id bigint, employee_number text, first_name text, last_name text,
+               local_date date, position_name text, local_start time, local_end time,
+               planned_start time, planned_end time, raw_hours numeric, rounded_hours numeric,
+               status shift_status, source shift_source, auto_closed boolean,
+               unscheduled boolean, note text)
+language plpgsql stable security invoker set search_path = public as $$
+begin
+  if not is_admin() then raise exception 'ACCESS_DENIED' using errcode = 'P0001'; end if;
+  return query
+  with pe as (
+    select pe.start_date, pe.end_date, pa.timezone,
+           coalesce(pe.frozen_rounding, pa.rounding_minutes)::int as rounding
+    from periods pe cross join settings pa where pe.id = p_period
+  )
+  select q.id, p.employee_number, p.first_name, p.last_name,
+         (q.starts_at at time zone pe.timezone)::date,
+         po.name,
+         (q.starts_at at time zone pe.timezone)::time,
+         (q.ends_at at time zone pe.timezone)::time,
+         a.planned_start, a.planned_end,
+         round(extract(epoch from q.ends_at - q.starts_at) / 3600.0, 2),
+         round(extract(epoch from round_time(q.ends_at, pe.rounding)
+                                - round_time(q.starts_at, pe.rounding)) / 3600.0, 2),
+         q.status, q.source, q.auto_closed, (q.assignment_id is null), q.note
+  from shifts q
+  cross join pe
+  join profiles p   on p.id = q.employee_id
+  join positions po on po.id = q.position_id
+  left join assignments a on a.id = q.assignment_id
+  where (q.starts_at at time zone pe.timezone)::date between pe.start_date and pe.end_date
+  order by p.last_name, p.first_name, q.starts_at;
+end $$;
+
+-- D2: brings closed shifts back inside the allowed range by changing the
+-- stored hours (the audit keeps the originals). Exactly one target: a period
+-- or a selection. A shift entirely out of range is left as is and returned.
+create function regularize_shifts(p_period bigint default null, p_ids bigint[] default null)
+returns table (updated_count int, out_of_range_ids bigint[])
+language plpgsql security definer set search_path = public as $$
+declare pa settings; pe periods;
+begin
+  if not is_admin() then raise exception 'ACCESS_DENIED' using errcode = 'P0001'; end if;
+  if (p_period is null) = (p_ids is null) then
+    raise exception 'REGULARIZE_TARGET_REQUIRED' using errcode = 'P0001';
+  end if;
+  select * into pa from settings where id = 1;
+  if p_period is not null then
+    select * into pe from periods where id = p_period;
+    if pe.id is null then raise exception 'PERIOD_NOT_FOUND' using errcode = 'P0001'; end if;
+    if pe.locked then raise exception 'PERIOD_LOCKED' using errcode = 'P0001'; end if;
+  end if;
+  perform set_config('app.context', 'regularize', true);
+
+  return query
+  with c as (
+    select q.id, q.starts_at, q.ends_at,
+           greatest(q.starts_at, ((q.starts_at at time zone pa.timezone)::date + pa.min_time)
+                                 at time zone pa.timezone) as new_start,
+           least(q.ends_at,      ((q.starts_at at time zone pa.timezone)::date + pa.max_time)
+                                 at time zone pa.timezone) as new_end
+    from shifts q
+    where q.ends_at is not null                         -- open shifts are skipped
+      and (p_ids is null or q.id = any(p_ids))
+      and (p_period is null
+           or (q.starts_at at time zone pa.timezone)::date between pe.start_date and pe.end_date)
+  ), updated as (
+    update shifts q set starts_at = c.new_start, ends_at = c.new_end
+      from c
+     where q.id = c.id and c.new_end > c.new_start
+       and (c.starts_at, c.ends_at) is distinct from (c.new_start, c.new_end)
+    returning q.id                                      -- locked period -> PERIOD_LOCKED, all undone
+  )
+  select (select count(*) from updated)::int,
+         (select array_agg(c.id order by c.id) from c where c.new_end <= c.new_start);
+end $$;
+
+grant execute on function round_time(timestamptz, int)          to authenticated;  -- used by fn_* (invoker)
+grant execute on function fn_totals(bigint)                     to authenticated;
+grant execute on function fn_details(bigint)                    to authenticated;
+grant execute on function regularize_shifts(bigint, bigint[])   to authenticated;
