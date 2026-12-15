@@ -171,3 +171,236 @@ create trigger audit after insert or update or delete on shift_templates
   for each row execute function trg_audit();
 create trigger audit after insert or update or delete on assignments
   for each row execute function trg_audit();
+
+-- ===========================================================================
+-- T1.6 - RPC: clocking and management
+-- Common pattern: security definer, explicit role check for admin functions,
+-- targeted grant execute. Live clocking uses the server's now(): the phone
+-- clock is never trusted.
+-- ===========================================================================
+
+-- --- clocking (any active signed-in user) ----------------------------------
+create function clock_in(p_position bigint default null) returns shifts
+language plpgsql security definer set search_path = public as $$
+declare
+  v            shifts;
+  pa           settings;
+  v_assignment assignments;
+  v_position   bigint;
+begin
+  if not exists (select 1 from profiles where id = auth.uid() and active) then
+    raise exception 'ACCESS_DENIED' using errcode = 'P0001';
+  end if;
+  perform set_config('app.context', 'clock', true);     -- clocking allowed at any time (D2)
+  select * into pa from settings where id = 1;
+  -- closest assignment of the day, for the default position and the link
+  select a.* into v_assignment from assignments a
+   where a.employee_id = auth.uid() and a.work_date = (now() at time zone pa.timezone)::date
+     and not exists (select 1 from shifts q where q.assignment_id = a.id)
+   order by abs(extract(epoch from a.planned_start - (now() at time zone pa.timezone)::time))
+   limit 1;
+  v_position := coalesce(p_position, v_assignment.position_id,
+                         (select default_position_id from profiles where id = auth.uid()));
+  if v_position is null then
+    raise exception 'POSITION_REQUIRED' using errcode = 'P0001';
+  end if;
+  insert into shifts (employee_id, position_id, starts_at, source, assignment_id)
+  values (auth.uid(), v_position, now(), 'clock', v_assignment.id)
+  returning * into v;                                   -- 23505 -> SHIFT_ALREADY_OPEN
+  return v;
+end $$;
+
+create function clock_out() returns shifts
+language plpgsql security definer set search_path = public as $$
+declare v shifts;
+begin
+  perform set_config('app.context', 'clock', true);
+  update shifts set ends_at = now()
+   where employee_id = auth.uid() and ends_at is null
+  returning * into v;
+  if v.id is null then
+    -- also after the nightly close: the front then shows "closed automatically at ..."
+    raise exception 'NO_OPEN_SHIFT' using errcode = 'P0001';
+  end if;
+  return v;
+end $$;
+
+-- --- own profile ------------------------------------------------------------
+-- the only write an employee may do on their profile
+create function set_language(p_language text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  update profiles set language = p_language where id = auth.uid();  -- check: fr / en
+end $$;
+
+-- --- admin: approval, conflicts, periods -------------------------------------
+create function approve_shifts(p_ids bigint[]) returns int
+language plpgsql security definer set search_path = public as $$
+declare v_count int;
+begin
+  if not is_admin() then raise exception 'ACCESS_DENIED' using errcode = 'P0001'; end if;
+  update shifts set status = 'approved'
+   where id = any(p_ids) and status <> 'approved';      -- locked period -> PERIOD_LOCKED
+  get diagnostics v_count = row_count;
+  return v_count;
+end $$;
+
+create function accept_conflict(p_a bigint, p_b bigint, p_note text) returns accepted_conflicts
+language plpgsql security definer set search_path = public as $$
+declare v accepted_conflicts;
+begin
+  if not is_admin() then raise exception 'ACCESS_DENIED' using errcode = 'P0001'; end if;
+  if coalesce(trim(p_note), '') = '' then
+    raise exception 'CONFLICT_NOTE_REQUIRED' using errcode = 'P0001';
+  end if;
+  insert into accepted_conflicts (shift_a, shift_b, note)
+  values (least(p_a, p_b), greatest(p_a, p_b), trim(p_note))   -- check (shift_a < shift_b)
+  returning * into v;
+  return v;
+end $$;
+
+create function lock_period(p_id bigint, p_approve_remaining boolean default false)
+returns periods
+language plpgsql security definer set search_path = public as $$
+declare pe periods; pa settings;
+begin
+  if not is_admin() then raise exception 'ACCESS_DENIED' using errcode = 'P0001'; end if;
+  select * into pe from periods where id = p_id for update;
+  if pe.id is null then raise exception 'PERIOD_NOT_FOUND' using errcode = 'P0001'; end if;
+  select * into pa from settings where id = 1;
+
+  -- shifts of the period (local date of the start)
+  if exists (select 1 from shifts q
+             where (q.starts_at at time zone pa.timezone)::date between pe.start_date and pe.end_date
+               and q.ends_at is null) then
+    raise exception 'PERIOD_HAS_OPEN_SHIFTS' using errcode = 'P0001';
+  end if;
+  if exists (select 1 from v_conflicts c join shifts q on q.id = c.shift_a
+             where (q.starts_at at time zone pa.timezone)::date between pe.start_date and pe.end_date) then
+    raise exception 'PERIOD_HAS_CONFLICTS' using errcode = 'P0001';
+  end if;
+  if exists (select 1 from shifts q
+             where (q.starts_at at time zone pa.timezone)::date between pe.start_date and pe.end_date
+               and q.status = 'submitted') then
+    if not p_approve_remaining then
+      raise exception 'PERIOD_HAS_UNAPPROVED' using errcode = 'P0001';
+    end if;
+    update shifts q set status = 'approved'
+     where (q.starts_at at time zone pa.timezone)::date between pe.start_date and pe.end_date
+       and q.status = 'submitted';
+  end if;
+
+  update periods set locked = true, locked_at = now(),
+                     locked_by = auth.uid(), frozen_rounding = pa.rounding_minutes
+   where id = p_id returning * into pe;
+  return pe;
+end $$;
+
+create function unlock_period(p_id bigint) returns periods
+language plpgsql security definer set search_path = public as $$
+declare pe periods;
+begin
+  if not is_admin() then raise exception 'ACCESS_DENIED' using errcode = 'P0001'; end if;
+  -- frozen_rounding back to null, otherwise a stale rounding would stay frozen
+  update periods set locked = false, locked_at = null, locked_by = null, frozen_rounding = null
+   where id = p_id returning * into pe;
+  if pe.id is null then raise exception 'PERIOD_NOT_FOUND' using errcode = 'P0001'; end if;
+  return pe;                                            -- the audit trigger logs it
+end $$;
+
+-- --- admin: profiles (called by the admin-employees Edge Function with the
+-- admin's JWT, so auth.uid() - and audit_log.created_by - is the admin, D4) ---
+create function normalize_email(p text) returns text
+language sql immutable as $$ select nullif(lower(trim(p)), '') $$;
+
+create function normalize_phone(p text) returns text
+language sql immutable as $$ select nullif(regexp_replace(coalesce(p, ''), '\D', '', 'g'), '') $$;
+
+-- refuses to leave the application without an active admin
+create function check_last_admin(p_id uuid, p_role user_role, p_active boolean) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if (p_role <> 'admin' or not p_active)
+     and exists (select 1 from profiles where id = p_id and role = 'admin' and active)
+     and not exists (select 1 from profiles where id <> p_id and role = 'admin' and active) then
+    raise exception 'LAST_ADMIN' using errcode = 'P0001';
+  end if;
+end $$;
+
+create function admin_create_profile(p_id uuid, p_fields jsonb) returns profiles
+language plpgsql security definer set search_path = public as $$
+declare v profiles;
+begin
+  if not is_admin() then raise exception 'ACCESS_DENIED' using errcode = 'P0001'; end if;
+  insert into profiles (id, employee_number, first_name, last_name, email, phone,
+                        role, default_position_id, language, active)
+  values (p_id,
+          trim(p_fields ->> 'employee_number'),
+          trim(p_fields ->> 'first_name'),
+          trim(p_fields ->> 'last_name'),
+          normalize_email(p_fields ->> 'email'),
+          normalize_phone(p_fields ->> 'phone'),
+          coalesce((p_fields ->> 'role')::user_role, 'employee'),
+          (p_fields ->> 'default_position_id')::bigint,
+          coalesce(p_fields ->> 'language', (select default_language from settings where id = 1)),
+          coalesce((p_fields ->> 'active')::boolean, true))
+  returning * into v;
+  return v;
+exception when unique_violation then
+  raise exception 'IDENTIFIER_IN_USE' using errcode = 'P0001';
+end $$;
+
+-- only the keys present in p_fields change; "unlock": true resets the PIN lock
+create function admin_update_profile(p_id uuid, p_fields jsonb) returns profiles
+language plpgsql security definer set search_path = public as $$
+declare v profiles;
+begin
+  if not is_admin() then raise exception 'ACCESS_DENIED' using errcode = 'P0001'; end if;
+  select * into v from profiles where id = p_id for update;
+  if v.id is null then raise exception 'NOT_FOUND' using errcode = 'P0001'; end if;
+
+  if p_fields ? 'employee_number' then v.employee_number := trim(p_fields ->> 'employee_number'); end if;
+  if p_fields ? 'first_name'      then v.first_name := trim(p_fields ->> 'first_name'); end if;
+  if p_fields ? 'last_name'       then v.last_name  := trim(p_fields ->> 'last_name'); end if;
+  if p_fields ? 'email'           then v.email := normalize_email(p_fields ->> 'email'); end if;
+  if p_fields ? 'phone'           then v.phone := normalize_phone(p_fields ->> 'phone'); end if;
+  if p_fields ? 'role'            then v.role := (p_fields ->> 'role')::user_role; end if;
+  if p_fields ? 'default_position_id' then
+    v.default_position_id := (p_fields ->> 'default_position_id')::bigint;
+  end if;
+  if p_fields ? 'language'        then v.language := p_fields ->> 'language'; end if;
+  if p_fields ? 'active'          then v.active := (p_fields ->> 'active')::boolean; end if;
+  if coalesce((p_fields ->> 'unlock')::boolean, false) then
+    v.pin_failures := 0;
+    v.locked_until := null;
+  end if;
+
+  perform check_last_admin(p_id, v.role, v.active);
+
+  update profiles set
+    employee_number = v.employee_number, first_name = v.first_name, last_name = v.last_name,
+    email = v.email, phone = v.phone, role = v.role,
+    default_position_id = v.default_position_id, language = v.language, active = v.active,
+    pin_failures = v.pin_failures, locked_until = v.locked_until
+   where id = p_id
+  returning * into v;
+  return v;
+exception when unique_violation then
+  raise exception 'IDENTIFIER_IN_USE' using errcode = 'P0001';
+end $$;
+
+-- --- keep-alive, callable without sign-in -----------------------------------
+create function ping() returns text language sql stable as $$ select 'pong' $$;
+
+-- --- execute rights ---------------------------------------------------------
+-- (closed by default since the rls migration: helpers and trigger functions stay closed)
+grant execute on function ping() to anon, authenticated;
+grant execute on function clock_in(bigint)                      to authenticated;
+grant execute on function clock_out()                           to authenticated;
+grant execute on function set_language(text)                    to authenticated;
+grant execute on function approve_shifts(bigint[])              to authenticated;
+grant execute on function accept_conflict(bigint, bigint, text) to authenticated;
+grant execute on function lock_period(bigint, boolean)          to authenticated;
+grant execute on function unlock_period(bigint)                 to authenticated;
+grant execute on function admin_create_profile(uuid, jsonb)     to authenticated;
+grant execute on function admin_update_profile(uuid, jsonb)     to authenticated;

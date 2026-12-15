@@ -68,8 +68,14 @@ create policy admin_write on assignments for all to authenticated
 -- ---------------------------------------------------------------------------
 -- Function execute rights: closed by default, opened explicitly
 -- ---------------------------------------------------------------------------
-revoke execute on all functions in schema public from public, anon;
-alter default privileges in schema public revoke execute on functions from public, anon;
+-- PostgreSQL grants execute on every new function to PUBLIC (so to anon) by a
+-- *global* default that a schema-level revoke cannot remove: hence the first
+-- "alter default privileges" without "in schema". Supabase also grants execute
+-- to anon and authenticated in public: removed too. Each function is then
+-- opened explicitly with "grant execute ... to authenticated" (or anon).
+revoke execute on all functions in schema public from public, anon, authenticated;
+alter default privileges revoke execute on functions from public;
+alter default privileges in schema public revoke execute on functions from anon, authenticated;
 
 -- the policies call is_admin() with the caller's rights
 grant execute on function is_admin() to authenticated;
