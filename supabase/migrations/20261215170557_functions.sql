@@ -143,6 +143,11 @@ for each row execute function trg_shifts_delete();
 create function trg_audit() returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
+  -- the retention purge (D1) must not copy the purged data back into the
+  -- audit, where it would be kept 3 more years
+  if coalesce(current_setting('app.context', true), '') = 'purge' then
+    return null;
+  end if;
   insert into audit_log (table_name, row_id, action, old_data, new_data)
   values (tg_table_name,
           coalesce(to_jsonb(new) ->> 'id', to_jsonb(old) ->> 'id',
