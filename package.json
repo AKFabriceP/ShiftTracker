@@ -15,6 +15,7 @@
     "lint:eslint": "eslint . --fix --cache",
     "format": "prettier --write --experimental-cli src/",
     "db:reset": "supabase db reset",
+    "db:seed": "node supabase/scripts/seed-accounts.ts",
     "db:test": "supabase test db",
     "db:types": "supabase gen types typescript --local > src/types/database.ts"
   },

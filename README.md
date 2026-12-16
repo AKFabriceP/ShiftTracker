@@ -33,6 +33,7 @@ Studio Supabase local : <http://127.0.0.1:54323>
 | Commande            | Rôle                                                  |
 | ------------------- | ----------------------------------------------------- |
 | `npm run db:reset`  | Reconstruit la base locale (migrations + `seed.sql`)  |
+| `npm run db:seed`   | Crée les 4 comptes de test (NIP 123456) et les données de démo, après `db:reset` |
 | `npm run db:test`   | Lance les tests pgTAP (`supabase/tests`)              |
 | `npm run db:types`  | Régénère `src/types/database.ts` (base locale)        |
 | `npm run test:unit` | Tests unitaires (Vitest)                              |
