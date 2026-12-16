@@ -1,5 +1,3 @@
-│
-▲  Ignoring supabase/config.toml because supabase/config.jsonc takes precedence. Delete the file you don't use.
 
 export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[]
 

@@ -118,9 +118,11 @@ create table shifts (
   note          text,
   assignment_id bigint references assignments on delete set null,  -- null = unscheduled
   auto_closed   boolean not null default false,   -- end set by the nightly close
-  -- an open shift extends to infinity, so it conflicts with later shifts (on purpose)
+  -- an open shift extends to infinity, so it conflicts with later shifts (on purpose).
+  -- greatest(): an end before the start must reach the check above (23514 ->
+  -- END_BEFORE_START); tstzrange would otherwise fail first with 22000.
   time_range    tstzrange generated always as
-               (tstzrange(starts_at, coalesce(ends_at, 'infinity'), '[)')) stored,
+               (tstzrange(starts_at, greatest(coalesce(ends_at, 'infinity'), starts_at), '[)')) stored,
   created_by    uuid default auth.uid(),
   created_at    timestamptz not null default now(),
   updated_by    uuid,
